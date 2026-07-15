@@ -471,12 +471,18 @@ static void matmul_i4_pair(float *yg, float *yu, const float *x,
     }
 }
 
+#include "kern_i4v2.h"
+
 static void matmul_qt(float *y,const float *x,QT *w,int S);
 static int g_no_fused_pair=0;  /* COLI_NO_FUSED_PAIR=1: disable the gate+up kernel fusion
  * that changes OMP scheduling vs separate matmul_qt calls — this
  * shifts floating-point accumulation order and can collapse MTP
  * draft acceptance by flipping near-ties (#163). */
 static void expert_gate_up(float *g,float *u,const float *x,QT *wg,QT *wu,int S){
+    if(g_i4v2&&S==1&&wg->fmt==2&&wu->fmt==2&&wg->I==wu->I&&wg->O==wu->O
+       &&i4v2_ok(wg->I)&&(wg->O&7)==0){
+        i4v2_pair(g,u,x,wg->q4,wg->s,wu->q4,wu->s,wg->I,wg->O); return;
+    }
     if(!g_no_fused_pair&&S==1&&wg->fmt==2&&wu->fmt==2&&wg->I==wu->I&&wg->O==wu->O)
         matmul_i4_pair(g,u,x,wg->q4,wg->s,wu->q4,wu->s,wg->I,wg->O);
     else { matmul_qt(g,x,wg,S); matmul_qt(u,x,wu,S); }
@@ -818,6 +824,11 @@ static void matmul_qt_ex(float *y, const float *x, QT *w, int S, int allow_idot)
     /* fmt=4: grouped int4 — always use the exact grouped kernel (no IDOT approximation,
      * since the whole point of grouped scales is better quality). */
     if(w->fmt==4){ matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs); return; }
+    /* I4V2: experimental S=1 VNNI kernel (kern_i4v2.h). Same int8-activation accuracy
+     * class as IDOT, so it obeys allow_idot (attention q/kv projections stay exact). */
+    if(g_i4v2 && allow_idot && w->fmt==2 && S==1 && i4v2_ok(w->I)){
+        i4v2_matmul_s1(y,x,w->q4,w->s,w->I,w->O); return;
+    }
     /* int8 IDOT vince sempre (1.4-2.5x). int4 IDOT: l'autore su AVX2 trovo' che a S=1
      * non ripaga (soglia S>=2); ma su ARM/SDOT il singolo token CONVIENE (vedi g_i4s /
      * PR #9 per il gemello VNNI). Soglia configurabile con I4S.
@@ -2212,6 +2223,175 @@ static int expert_is_resident(Model *m, int layer, int eid){
     return 0;
 }
 
+/* ================= MOE1R (env MOE1R=1, default OFF) =========================
+ * S==1 decode restructure: ONE OpenMP parallel region per 64-block of unique
+ * routed experts, instead of 2 team dispatches + 2 serial interludes (SiLU
+ * expf loop, scatter) per expert — ~1,400 fork/joins per forward at K=8 over
+ * 76 sparse layers (notes/hotpath-architecture.md §1.5, §9 row 2). Phases
+ * inside the single region (worksharing barriers between them):
+ *   1   gate+up rows of ALL experts        (was: 1 OMP region per expert)
+ *   2   SiLU*up elementwise                (was: serial expf loop per expert)
+ *   2b  [I4V2] per-expert int8 activation quant for the down proj
+ *   3   down-proj rows of ALL experts      (was: 1 OMP region per expert)
+ *   4   out[d] += sum_e w_e*h_e[d], each element owned by ONE thread and
+ *       accumulated in union order — the same order as the stock serial
+ *       scatter (per-position accumulation order preserved; FASE E adds the
+ *       shared expert after this, unchanged).
+ * Numerics: per output element the arithmetic is IDENTICAL to the stock path
+ * (dot_i4f_avx512 + scalar tail + per-row scale, or the i4v2 8-row VNNI blocks
+ * when I4V2=1); only the thread-to-row assignment changes. MOE1R=1 is expected
+ * token-identical to MOE1R=0 under equal kernel flags. Any shape/format/flag
+ * combination this cannot replicate bit-exactly returns 0 -> stock loop. */
+static int g_moe1r=0;
+/* instrumentation: prove the restructured path fires (same pattern as [I4V2]) */
+static _Atomic long g_moe1r_blocks, g_moe1r_experts;
+__attribute__((destructor)) static void moe1r_report(void){
+    if(g_moe1r_blocks)
+        fprintf(stderr,"[MOE1R] blocks=%ld experts=%ld\n",
+                (long)g_moe1r_blocks,(long)g_moe1r_experts);
+}
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+/* exact per-row dot: same kernel + scalar tail as matmul_i4 / matmul_i4_pair */
+static inline float moe1r_dotrow(const uint8_t *w, const float *x, int I){
+    float a=dot_i4f_avx512(w,x,I); int i=I&~31;
+    for(;i+1<I;i+=2){ uint8_t b=w[i>>1]; a+=x[i]*(float)((b&15)-8)+x[i+1]*(float)((b>>4)-8); }
+    if(i<I) a+=x[i]*(float)((w[i>>1]&15)-8);
+    return a;
+}
+typedef struct { float *G,*U,*H,*SA; int8_t *AQ,*AX; int32_t *SUMA;
+                 int64_t gu_cap,h_cap,aq_cap; int ax_cap,e_cap; } Moe1RScratch;
+static _Thread_local Moe1RScratch g_m1r;
+static void *m1r_grow(void *p, size_t nb){
+    void *q=realloc(p,nb); if(!q){ fprintf(stderr,"OOM moe1r scratch\n"); exit(1); } return q;
+}
+/* Compute one 64-block of unique experts at S==1 in a single parallel region.
+ * use[j] = resolved slots (async loads already drained by the caller),
+ * uniq_blk[j] their ids; idxs/wsel/keff0 = position 0's routing.
+ * Returns 1 iff the block was fully computed (out updated). */
+static int moe1r_block(Model *m, ESlot **use, const int *uniq_blk, int nb,
+                       const int *idxs, const float *wsel, int keff0,
+                       const float *x, float *out, int D, int I){
+    ESlot *ee[64]; float we[64]; int ne=0;
+    for(int j=0;j<nb;j++){
+        int eid=uniq_blk[j]; float w=0; int found=0;
+        for(int kk=0;kk<keff0;kk++) if(idxs[kk]==eid){ w=wsel[kk]; found=1; break; }
+        if(!found) continue;                     /* nr==0: not used by this position */
+        ESlot *e=use[j];
+        if(e->g.fmt!=2||e->u.fmt!=2||e->d.fmt!=2) return 0;   /* e.g. MTP int8 layer */
+        if(e->g.I!=D||e->u.I!=D||e->d.O!=D||e->g.O!=I||e->u.O!=I||e->d.I!=I) return 0;
+        ee[ne]=e; we[ne]=w; ne++;
+    }
+    if(!ne) return 1;
+    /* mirror the stock per-matmul I4V2 gates exactly (expert_gate_up / matmul_qt_ex) */
+    int v2p = g_i4v2 && i4v2_ok(D) && (I&7)==0;   /* gate+up pair arm */
+    int v2d = g_i4v2 && i4v2_ok(I);               /* down-proj arm */
+    if(!v2p || !v2d){
+        /* the exact-f32 arm replicates matmul_i4/_pair bit-for-bit only under the
+         * default kernel flags: AVX-512 tree accumulation on, and no int4 IDOT at
+         * S=1 (I4S<=1 would flip the stock down proj onto dot_i4i8). */
+        if(!g_i4_acc512) return 0;
+        if(g_idot && g_i4s<=1) return 0;
+    }
+    int64_t gu=(int64_t)ne*I, hn=(int64_t)ne*D;
+    if(gu>g_m1r.gu_cap){ g_m1r.G=m1r_grow(g_m1r.G,(size_t)gu*sizeof(float));
+                         g_m1r.U=m1r_grow(g_m1r.U,(size_t)gu*sizeof(float)); g_m1r.gu_cap=gu; }
+    if(hn>g_m1r.h_cap){ g_m1r.H=m1r_grow(g_m1r.H,(size_t)hn*sizeof(float)); g_m1r.h_cap=hn; }
+    float *G=g_m1r.G,*U=g_m1r.U,*H=g_m1r.H;
+    const int rbD=(D+1)/2, rbI=(I+1)/2;
+    double t0=now_s();
+#if I4V2_AVAILABLE
+    if(v2d && ne>g_m1r.e_cap){ g_m1r.SA=m1r_grow(g_m1r.SA,(size_t)ne*sizeof(float));
+                               g_m1r.SUMA=m1r_grow(g_m1r.SUMA,(size_t)ne*sizeof(int32_t)); g_m1r.e_cap=ne; }
+    if(v2d && gu>g_m1r.aq_cap){ g_m1r.AQ=m1r_grow(g_m1r.AQ,(size_t)gu); g_m1r.aq_cap=gu; }
+    if(v2p && D>g_m1r.ax_cap){ g_m1r.AX=m1r_grow(g_m1r.AX,(size_t)D); g_m1r.ax_cap=D; }
+    float *SA=g_m1r.SA; int8_t *AQ=g_m1r.AQ, *AX=g_m1r.AX; int32_t *SUMA=g_m1r.SUMA;
+    float sa_x=0.f; int32_t suma_x=0;
+    if(v2p) sa_x=i4v2_prep_buf(x,D,AX,&suma_x);   /* one x-quant for ALL experts */
+    const float bias_x=8.f*(float)suma_x;
+#endif
+    #pragma omp parallel
+    {
+        /* phase 1: gate+up rows of all experts */
+#if I4V2_AVAILABLE
+        if(v2p){
+            int nblk=(2*I)/8;                      /* (I&7)==0 by the v2p gate */
+            #pragma omp for schedule(static)
+            for(int t=0;t<ne*nblk;t++){
+                int e2=t/nblk, zb=(t%nblk)*8, gate=zb<I, o=gate?zb:zb-I;
+                QT *wq = gate ? &ee[e2]->g : &ee[e2]->u;
+                float *y = (gate?G:U) + (int64_t)e2*I;
+                i4v2_rows8(y+o, wq->q4+(int64_t)o*rbD, wq->s+o, AX, sa_x, bias_x, D);
+            }
+        } else
+#endif
+        {
+            #pragma omp for schedule(static)
+            for(int64_t t=0;t<(int64_t)ne*2*I;t++){
+                int e2=(int)(t/(2*I)); int z=(int)(t%(2*I)); int gate=z<I, o=gate?z:z-I;
+                QT *wq = gate ? &ee[e2]->g : &ee[e2]->u;
+                ((gate?G:U)+(int64_t)e2*I)[o]=moe1r_dotrow(wq->q4+(int64_t)o*rbD,x,D)*wq->s[o];
+            }
+        }
+        /* phase 2: SiLU (was a serial expf loop between the two team dispatches) */
+        #pragma omp for schedule(static)
+        for(int64_t z=0;z<(int64_t)ne*I;z++) G[z]=siluf(G[z])*U[z];
+#if I4V2_AVAILABLE
+        if(v2d){
+            /* phase 2b: per-expert int8 activation quant for the v2 down proj */
+            #pragma omp for schedule(static)
+            for(int e2=0;e2<ne;e2++)
+                SA[e2]=i4v2_prep_buf(G+(int64_t)e2*I,I,AQ+(int64_t)e2*I,&SUMA[e2]);
+            /* phase 3: down-proj rows, same 8-blocks (+ per-row tail) as i4v2_matvec */
+            int dblk=(D+7)/8;
+            #pragma omp for schedule(static)
+            for(int t=0;t<ne*dblk;t++){
+                int e2=t/dblk, ob=(t%dblk)*8;
+                QT *wd=&ee[e2]->d; float bias=8.f*(float)SUMA[e2];
+                if(D-ob>=8) i4v2_rows8(H+(int64_t)e2*D+ob, wd->q4+(int64_t)ob*rbI, wd->s+ob,
+                                       AQ+(int64_t)e2*I, SA[e2], bias, I);
+                else for(int o=ob;o<D;o++)
+                    H[(int64_t)e2*D+o]=wd->s[o]*SA[e2]*
+                        ((float)i4v2_row(wd->q4+(int64_t)o*rbI,AQ+(int64_t)e2*I,I)-bias);
+            }
+        } else
+#endif
+        {
+            #pragma omp for schedule(static)
+            for(int64_t t=0;t<(int64_t)ne*D;t++){
+                int e2=(int)(t/D), o=(int)(t%D);
+                QT *wd=&ee[e2]->d;
+                H[(int64_t)e2*D+o]=moe1r_dotrow(wd->q4+(int64_t)o*rbI,G+(int64_t)e2*I,I)*wd->s[o];
+            }
+        }
+        /* phase 4: weighted accumulation into out, experts in union order per
+         * element — bit-identical order to the stock serial scatter */
+        #pragma omp for schedule(static)
+        for(int d=0;d<D;d++){
+            float acc=out[d];
+            for(int e2=0;e2<ne;e2++) acc+=we[e2]*H[(int64_t)e2*D+d];
+            out[d]=acc;
+        }
+    }
+#if I4V2_AVAILABLE
+    if(v2p) g_i4v2_pair_calls+=ne;
+    if(v2d) g_i4v2_mv_calls+=ne;
+    if(v2p||v2d) g_i4v2_bytes += (long long)ne*
+        ((v2p?2LL*(int64_t)I*rbD:0)+(v2d?(int64_t)D*rbI:0));
+#endif
+    g_moe1r_blocks++; g_moe1r_experts+=ne;
+    m->t_emm += now_s()-t0;
+    return 1;
+}
+#else
+static int moe1r_block(Model *m, ESlot **use, const int *uniq_blk, int nb,
+                       const int *idxs, const float *wsel, int keff0,
+                       const float *x, float *out, int D, int I){
+    (void)m;(void)use;(void)uniq_blk;(void)nb;(void)idxs;(void)wsel;(void)keff0;
+    (void)x;(void)out;(void)D;(void)I;
+    return 0;   /* no AVX-512 build: no bit-exact single-region arm yet */
+}
+#endif
+
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int with_shared){
     if(g_pilot_real){   /* barriera cross-layer: prendi possesso di QUESTO layer e aspetta
                          * l'eventuale load-pilota in volo sullo stesso layer (dopodiche' il
@@ -2554,7 +2734,24 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int 
         }
         #undef MB_BUILD
 #endif
-        if(!metal_done)
+        /* MOE1R: whole block in ONE parallel region (S==1 decode restructure).
+         * Every dispatched async load is drained up front (the stock loop does the
+         * same per expert; pipe_wait is idempotent), so a fallback (return 0) can
+         * still run the stock loop safely. */
+        int moe1r_done=0;
+        if(g_moe1r && S==1 && !metal_done
+#ifdef COLI_METAL
+           && !g_metal_enabled
+#endif
+#ifdef COLI_CUDA
+           && !g_cuda_enabled
+#endif
+          ){
+            if(g_pipe) for(int j=0;j<nb;j++) if(qof[j]>=0){
+                double tw=now_s(); pipe_wait(qof[j]); m->t_edisk += now_s()-tw; }
+            moe1r_done=moe1r_block(m,use,uniq+base,nb,idxs,ws,keff[0],x,out,D,I);
+        }
+        if(!metal_done && !moe1r_done)
         for(int j=0;j<nb;j++){ int eid=uniq[base+j]; ESlot *e=use[j];
             /* Drain this miss's async load BEFORE the nr==0 early-exit below: every
              * dispatched slot must be waited before the end-of-block LRU swap can reuse
@@ -5009,6 +5206,8 @@ int main(int argc, char **argv){
      * EN: matmul_qt documents the int4 IDOT threshold as "configurable via I4S", but the
      * getenv was missing, so the knob did nothing. I4S=<n> -> int4 IDOT only for S>=n. */
     if(getenv("I4S")) g_i4s=atoi(getenv("I4S"));
+    if(getenv("I4V2")) g_i4v2=atoi(getenv("I4V2"));   /* experimental S=1 VNNI decode kernel (kern_i4v2.h) */
+    if(getenv("MOE1R")) g_moe1r=atoi(getenv("MOE1R")); /* one OMP region per moe() expert block at S=1 (Day-2 restructure, default OFF) */
     g_temp = getenv("TEMP")?atof(getenv("TEMP")):-1;       /* -1 = auto (1.0 chat/testo, greedy altrove) */
     g_nuc  = getenv("NUCLEUS")?atof(getenv("NUCLEUS")):0.90f;  /* piu' stretto dell'ufficiale 0.95: la coda int4 e' rumore */
     if(getenv("SEED")) g_rng = (uint64_t)atoll(getenv("SEED"))*0x9E3779B97F4A7C15ULL+1;
