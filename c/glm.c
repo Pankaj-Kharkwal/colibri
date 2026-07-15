@@ -4873,6 +4873,29 @@ static void cap_for_ram(Model *m, double ram_gb, int ebits, int max_ctx){
 }
 
 int main(int argc, char **argv){
+#ifdef __linux__
+    /* COLI_PROC_SLOT=i/N — multi-tenant serving: pin this process to slice i of N
+     * equal contiguous logical-CPU ranges BEFORE libgomp initializes. Without this,
+     * the hot-thread tuning below (OMP_PROC_BIND=close) makes every co-located
+     * instance bind to the same first cores: measured ~20x per-stream collapse with
+     * 2x16 threads on a 64-CPU host. The affinity mask survives the execv re-exec. */
+    {
+        const char *slot = getenv("COLI_PROC_SLOT");
+        if(slot && *slot){
+            int si=-1, sn=0;
+            if(sscanf(slot, "%d/%d", &si, &sn)==2 && sn>0 && si>=0 && si<sn){
+                long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                long span = ncpu/sn; if(span<1) span=1;
+                long lo = si*span, hi = (si==sn-1) ? ncpu : lo+span;
+                cpu_set_t set; CPU_ZERO(&set);
+                for(long c=lo; c<hi && c<ncpu; c++) CPU_SET((int)c, &set);
+                if(sched_setaffinity(0, sizeof(set), &set)==0)
+                    fprintf(stderr, "[PROC_SLOT] slot %d/%d -> CPUs %ld-%ld\n", si, sn, lo, hi-1);
+                else perror("[PROC_SLOT] sched_setaffinity");
+            } else fprintf(stderr, "[PROC_SLOT] ignoring invalid COLI_PROC_SLOT='%s' (want i/N)\n", slot);
+        }
+    }
+#endif
     /* ---- Permanent OpenMP hot-thread tuning. The per-expert matmul regions are
      * tiny and back-to-back; with the default passive wait policy libgomp parks
      * the worker team between regions and the re-wake latency dominates. Keeping
