@@ -1510,8 +1510,15 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
         if(g_metal_enabled) coli_metal_register(s->slab,need);
 #else
         compat_aligned_free(s->slab);
-        if(posix_memalign((void**)&s->slab,4096,wtot+8192)){fprintf(stderr,"OOM slab\n"); if(fatal) exit(1); s->slab=NULL; s->slab_cap=0; return -1;}
-        s->slab_cap=wtot+8192;
+        { size_t hp=(size_t)2<<20;
+          size_t al = g_hugel ? hp : 4096;
+          size_t need = g_hugel ? (((size_t)wtot+8192+hp-1)&~(hp-1)) : (size_t)(wtot+8192);
+          if(posix_memalign((void**)&s->slab,al,need)){fprintf(stderr,"OOM slab\n"); if(fatal) exit(1); s->slab=NULL; s->slab_cap=0; return -1;}
+          s->slab_cap=(int64_t)need;
+#ifdef MADV_HUGEPAGE
+          if(g_hugel) madvise(s->slab,need,MADV_HUGEPAGE);
+#endif
+        }
 #endif
     }
     if(!s->fslab || ftot > s->fslab_cap){
@@ -3440,7 +3447,7 @@ static float *step_all(Model *m, const int *ids, int S, int pos_base){
 
 /* One decode token from each independent sequence, evaluated as a single MoE
  * batch.  Prefill and speculative batches retain their contiguous-KV path. */
-static float *step_decode_batch(Model *m, const DecodeRow *rows, int S){
+static float *step_decode_batch_h(Model *m, const DecodeRow *rows, int S, float **hid_out){
     Cfg *c=&m->c; int D=c->hidden;
     /* Ragged KV currently uses MLA absorption; the stack kernel is sized to 512. */
     if(!rows || S<1 || S>64 || c->kv_lora>512) return NULL;
@@ -3458,7 +3465,16 @@ static float *step_decode_batch(Model *m, const DecodeRow *rows, int S){
                (m->has_dsa && c->idx_type[l] &&
                 (!rows[s].kv->Ic || !rows[s].kv->Ic[l]))){ free(x); return NULL; }
         }
-        for(int p=0;p<s;p++) if(rows[p].kv==rows[s].kv){ free(x); return NULL; }
+        /* MUXMTP: same-KV rows are legal ONLY as one contiguous run with
+         * consecutive ascending positions (a stream's committed token + its
+         * drafts). attention_rows writes every new KV row before any score
+         * loop reads, and nt=pos+1-kv_start causally masks in-batch
+         * predecessors, so a consecutive run is safe; anything else is not. */
+        { int prev_same = (s>0 && rows[s-1].kv==rows[s].kv);
+          for(int p=0;p<s;p++) if(rows[p].kv==rows[s].kv){
+              if(!prev_same || rows[s].pos!=rows[s-1].pos+1 || rows[p].pos>=rows[s].pos){
+                  free(x); return NULL; }
+          } }
         kvs[s]=rows[s].kv; positions[s]=rows[s].pos;
         embed_row(m,rows[s].token,x+(int64_t)s*D);
     }
@@ -3470,8 +3486,12 @@ static float *step_decode_batch(Model *m, const DecodeRow *rows, int S){
     float *logit=falloc((int64_t)S*c->vocab);
     matmul_qt(logit,norm,&m->lm_head,S);
     m->t_head+=now_s()-th0;
-    free(x); free(norm);
+    if(hid_out) *hid_out=x; else free(x);   /* pre-final-norm hiddens: MTP absorb needs them */
+    free(norm);
     return logit;
+}
+static float *step_decode_batch(Model *m, const DecodeRow *rows, int S){
+    return step_decode_batch_h(m,rows,S,NULL);
 }
 
 /* METODO E — prompt-lookup: cerca l'occorrenza piu' recente dell'ultimo bigramma nel
@@ -4235,7 +4255,10 @@ out:
     return nrec;
 }
 
-typedef struct { KVState kv; int *hist, len, first; } ServeCtx;
+/* MUXMTP=1: per-stream MTP speculation inside the lockstep mux (MUXMTP_G drafts,
+ * default 3). hlast = each stream's last true pre-final-norm hidden, the draft seed. */
+static int g_muxmtp=0, g_muxmtp_g=3;
+typedef struct { KVState kv; int *hist, len, first; float *hlast; } ServeCtx;
 static double kv_pool_bytes(Model *m, int max_ctx);
 
 static void serve_ctx_init(Model *m, ServeCtx *s, const char *snap, int slot, int maxctx){
@@ -4244,6 +4267,7 @@ static void serve_ctx_init(Model *m, ServeCtx *s, const char *snap, int slot, in
     kv_bind(m,&s->kv); kv_alloc(m,maxctx);
     s->hist=malloc(maxctx*sizeof(int));
     if(!s->hist){ fprintf(stderr,"OOM serve_ctx_init hist\n"); exit(1); }
+    s->hlast=falloc(m->c.hidden);
     s->first=1;
     if(slot==0) snprintf(s->kv.disk_path,sizeof(s->kv.disk_path),"%s/.coli_kv",snap);
     else snprintf(s->kv.disk_path,sizeof(s->kv.disk_path),"%s/.coli_kv.%d",snap,slot);
@@ -4255,6 +4279,7 @@ static void serve_ctx_free(Model *m, ServeCtx *s){
     if(k->Lc) for(int i=0;i<NR;i++){ free(k->Lc[i]); free(k->Rc[i]); }
     if(k->Ic) for(int i=0;i<m->c.n_layers;i++) free(k->Ic[i]);
     free(k->Lc); free(k->Rc); free(k->Ic); free(k->kv_start); free(s->hist);
+    free(s->hlast);
 }
 
 typedef struct {
@@ -4340,6 +4365,8 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, int nctx,
     free(tmp);
     float *logit = add>0 ? step(m,sc->hist+sc->len,add,sc->len)
                          : step(m,sc->hist+sc->len-1,1,sc->len-1);
+    if(g_muxmtp && m->has_mtp)   /* draft seed: true hidden of the last prompt position */
+        memcpy(sc->hlast, m->hlast, (size_t)m->c.hidden*sizeof(float));
     sc->len+=add; sc->first=0;
     ServeReq *r=&req[sub.slot]; memset(r,0,sizeof(*r));
     r->id=sub.id; r->maximum=sub.max_tokens; r->temp=sub.temperature; r->top_p=sub.top_p;
@@ -4357,7 +4384,12 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, int nctx,
 static void run_serve_mux(Model *m, const char *snap){
     char tkp[2048]; snprintf(tkp,sizeof(tkp),"%s/tokenizer.json",snap);
     Tok T; tok_load(&T,tkp); int eos=tok_id_of(&T,"<|endoftext|>"); stops_arm(&m->c,eos);
-    g_draft=0; /* one scheduler owns every forward; MTP/speculation is not ragged-safe */
+    /* Plain mux: one scheduler owns every forward; single-stream speculation is
+     * not ragged-safe, so g_draft=0. MUXMTP replaces it with batch-safe per-stream
+     * speculation and needs g_draft>0 only so prefill's mtp_absorb still seeds
+     * each stream's MTP KV with the prompt (step() gates on it). */
+    if(g_muxmtp && m->has_mtp){ if(g_draft<1) g_draft=g_muxmtp_g; }
+    else g_draft=0;
     int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096;
     int nctx=getenv("KV_SLOTS")?atoi(getenv("KV_SLOTS")):1;
     if(nctx<1||nctx>16){fprintf(stderr,"KV_SLOTS deve essere tra 1 e 16\n");exit(2);}
@@ -4411,6 +4443,67 @@ static void run_serve_mux(Model *m, const char *snap){
         }
         active=0; for(int i=0;i<nctx;i++) active+=req[i].active;
         if(!active){ if(eof) break; continue; }
+        if(g_muxmtp && m->has_mtp){
+            /* ---- MUXMTP: per-stream MTP speculation in the lockstep batch ----
+             * A: draft serially per stream (MTP layer only, cheap, bound KV)
+             * B: ONE batched verify forward over all committed+draft rows
+             * C: per-stream greedy-prefix accept + bonus token
+             * D: per-stream absorb of verified pairs into that stream's MTP KV.
+             * Invariant preserved from the plain loop: hist[len] == pending. */
+            int G=g_muxmtp_g; if(G<0)G=0; if(G>8)G=8;   /* G=0: passthrough (debug) */
+            DecodeRow mrows[64]; int mslots[16], mbase[16], mgs[16], MS=0, SV=0;
+            int draft[16][8];
+            for(int i=0;i<nctx && SV+1+G<=64;i++) if(req[i].active){
+                ServeCtx *sc=&ctx[i];
+                int g=0;
+                if(G>0){
+                    kv_bind(m,&sc->kv);
+                    memcpy(m->hlast, sc->hlast, (size_t)m->c.hidden*sizeof(float));
+                    g=mtp_draft(m, req[i].pending, sc->len, G, draft[MS]);
+                    m->mtp_prop+=g;
+                }
+                mslots[MS]=i; mbase[MS]=SV; mgs[MS]=g;
+                mrows[SV++]=(DecodeRow){&sc->kv, req[i].pending, sc->len};
+                for(int j=0;j<g;j++) mrows[SV++]=(DecodeRow){&sc->kv, draft[MS][j], sc->len+1+j};
+                MS++;
+            }
+            float *hid=NULL;
+            float *mlo=step_decode_batch_h(m,mrows,SV,&hid);
+            if(!mlo){fprintf(stderr,"decode batch failed\n");break;}
+            m->n_fw++;
+            int V=m->c.vocab, D=m->c.hidden;
+            for(int s=0;s<MS;s++){
+                int i=mslots[s]; ServeCtx *sc=&ctx[i]; ServeReq *r=&req[i];
+                g_temp=r->temp; g_nuc=r->top_p;
+                int k=0;
+                for(; k<mgs[s]; k++)
+                    if(argmax_v(mlo+(int64_t)(mbase[s]+k)*V, V) != draft[s][k]) break;
+                m->mtp_acc+=k;
+                sc->len++;                      /* committed (pending) row is now history */
+                int done=0;
+                for(int j=0;j<k && !done;j++){  /* emit accepted drafts */
+                    int t=draft[s][j];
+                    sc->hist[sc->len]=t; sc->len++; r->emitted++; m->n_emit++;
+                    mux_data(&T,r->id,t);
+                    if(t==eos||is_stop(t)||r->emitted>=r->maximum){ mux_done(m,sc,r); done=1; }
+                }
+                if(done) continue;
+                int next=pick_tok(mlo+(int64_t)(mbase[s]+k)*V, V, -1);   /* bonus token */
+                if(getenv("MUXMTP_TRACE"))
+                    fprintf(stderr,"[MUXMTP] id=%llu len=%d k=%d/%d drafts=%d,%d,%d bonus=%d\n",
+                            r->id, sc->len, k, mgs[s],
+                            mgs[s]>0?draft[s][0]:-1, mgs[s]>1?draft[s][1]:-1, mgs[s]>2?draft[s][2]:-1, next);
+                if(next==eos || is_stop(next)){ mux_done(m,sc,r); continue; }
+                r->pending=next; sc->hist[sc->len]=next; r->emitted++; m->n_emit++;
+                mux_data(&T,r->id,next);
+                memcpy(sc->hlast, hid+(int64_t)(mbase[s]+k)*D, (size_t)D*sizeof(float));
+                kv_bind(m,&sc->kv);
+                if(k>=1) mtp_absorb(m, sc->hist+sc->len-k, hid+(int64_t)mbase[s]*D, k, sc->len-1-k);
+                if(r->emitted>=r->maximum) mux_done(m,sc,r);
+            }
+            free(mlo); free(hid);
+            continue;
+        }
         DecodeRow rows[16]; int slots[16], S=0;
         for(int i=0;i<nctx;i++) if(req[i].active){
             rows[S]=(DecodeRow){&ctx[i].kv,req[i].pending,ctx[i].len}; slots[S++]=i;
@@ -4845,6 +4938,31 @@ static int pin_rec_cmp(const void *a,const void *b){
     const PinRec *x=a,*y=b; return x->c<y->c?1:x->c>y->c?-1:0;
 }
 static double expert_avail(Model *m, double ram_gb, int ebits, int max_ctx);  /* def. sotto */
+#ifndef _WIN32
+/* HUGEP helpers: weight/scale byte split (qt_bytes = wbytes + sbytes) and the
+ * arena copier that repoints a QT at its THP-backed copy. */
+static int64_t qt_wbytes(const QT *t){
+    int64_t n=(int64_t)t->O*t->I;
+    if(t->fmt==0) return n*4;
+    if(t->fmt==1) return n;
+    if(t->fmt==3) return (int64_t)t->O*((t->I+3)/4);
+    return (int64_t)t->O*((t->I+1)/2);            /* fmt 2 & 4 */
+}
+static int64_t qt_sbytes(const QT *t){
+    if(t->fmt==0) return 0;
+    if(t->fmt==4){ int ng=(t->I+t->gs-1)/t->gs; return (int64_t)t->O*ng*4; }
+    return (int64_t)t->O*4;
+}
+static void qt_to_arena(QT *t, char **cur){
+    int64_t wb=qt_wbytes(t), sb=qt_sbytes(t);
+    if(t->fmt==0){ memcpy(*cur,t->qf,(size_t)wb); t->qf=(float*)*cur; *cur+=wb; return; }
+    const void *src = t->fmt==1 ? (const void*)t->q8 : (const void*)t->q4;
+    memcpy(*cur,src,(size_t)wb);
+    t->q8=(int8_t*)*cur; t->q4=(uint8_t*)*cur; *cur+=wb;
+    memcpy(*cur,t->s,(size_t)sb); t->s=(float*)*cur; *cur+=sb;
+}
+#endif
+
 static void pin_load(Model *m, const char *statspath, double gb){
     FILE *f=fopen(statspath,"r"); if(!f){ perror(statspath); return; }
     Cfg *c=&m->c; int cap=(c->n_layers+1)*c->n_experts;
@@ -4913,6 +5031,41 @@ static void pin_load(Model *m, const char *statspath, double gb){
     for(int a=0;a<(gpu_prefix?gpu_prefix:npin);a++)
         expert_load(m,r[a].l,r[a].e,&m->pin[r[a].l][slot_of[a]],1);
     m->resident_bytes+=(int64_t)(gpu_prefix?gpu_prefix:npin)*eb;
+#ifndef _WIN32
+    /* HUGEP=<GB>: copy the hottest pinned experts out of 4 KiB file-backed mmap
+     * pages into one 2 MiB-aligned THP arena. Two measured effects (see
+     * html/learning/dram-internals.html): the L2 streamer stops restarting at
+     * every 4 KiB page boundary, and STLB walks on the hot set drop ~512×.
+     * Pins are heat-ranked, so a partial budget covers the top of the traffic.
+     * Caveat: REPIN>0 swaps pin slots back to mmap views (harmless, loses THP). */
+    { double hugep_gb=getenv("HUGEP")?atof(getenv("HUGEP")):0.0;
+    if(hugep_gb>0 && !gpu_prefix && npin>0){
+        int hp_n=0; int64_t need=0, budget_b=(int64_t)(hugep_gb*1e9);
+        int64_t *hoff=malloc((size_t)npin*sizeof(int64_t));
+        for(int a=0;a<npin;a++){
+            ESlot *s=&m->pin[r[a].l][slot_of[a]];
+            int64_t b=qt_bytes(&s->g)+qt_bytes(&s->u)+qt_bytes(&s->d);
+            if(need+b>budget_b) break;
+            hoff[a]=need; need+=b; hp_n++;
+        }
+        char *arena=NULL;
+        if(hp_n>0 && posix_memalign((void**)&arena,(size_t)2<<20,(size_t)need)==0){
+#ifdef MADV_HUGEPAGE
+            madvise(arena,(size_t)need,MADV_HUGEPAGE);
+#endif
+            /* parallel copy: spreads first-touch across the team's NUMA nodes —
+             * no worse than the page-cache blend it replaces */
+            #pragma omp parallel for schedule(dynamic,4)
+            for(int a=0;a<hp_n;a++){
+                ESlot *s=&m->pin[r[a].l][slot_of[a]];
+                char *cur=arena+hoff[a];
+                qt_to_arena(&s->g,&cur); qt_to_arena(&s->u,&cur); qt_to_arena(&s->d,&cur);
+            }
+            fprintf(stderr,"[HUGEP] %d/%d pinned experts (%.1f GB) copied to THP arena\n",hp_n,npin,need/1e9);
+        }
+        free(hoff);
+    } }
+#endif
 #ifdef COLI_CUDA
     if(g_cuda_enabled && budget>0){
         int gpu_limit=gpu_prefix?gpu_prefix:npin;
@@ -5207,6 +5360,9 @@ int main(int argc, char **argv){
      * getenv was missing, so the knob did nothing. I4S=<n> -> int4 IDOT only for S>=n. */
     if(getenv("I4S")) g_i4s=atoi(getenv("I4S"));
     if(getenv("I4V2")) g_i4v2=atoi(getenv("I4V2"));   /* experimental S=1 VNNI decode kernel (kern_i4v2.h) */
+    if(getenv("MUXMTP")) g_muxmtp=atoi(getenv("MUXMTP"));       /* per-stream MTP inside SERVE_BATCH mux */
+    if(getenv("MUXMTP_G")) g_muxmtp_g=atoi(getenv("MUXMTP_G")); /* drafts per stream (default 3) */
+    if(getenv("HUGEL")) g_hugel=atoi(getenv("HUGEL"));          /* THP-backed LRU expert slabs (use with COLI_MMAP=0) */
     if(getenv("MOE1R")) g_moe1r=atoi(getenv("MOE1R")); /* one OMP region per moe() expert block at S=1 (Day-2 restructure, default OFF) */
     g_temp = getenv("TEMP")?atof(getenv("TEMP")):-1;       /* -1 = auto (1.0 chat/testo, greedy altrove) */
     g_nuc  = getenv("NUCLEUS")?atof(getenv("NUCLEUS")):0.90f;  /* piu' stretto dell'ufficiale 0.95: la coda int4 e' rumore */

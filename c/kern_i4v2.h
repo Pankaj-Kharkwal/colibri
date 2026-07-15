@@ -23,6 +23,10 @@
 #define KERN_I4V2_H
 
 static int g_i4v2 = 0;
+/* HUGEL=1 (declared here so expert_load sees it early): LRU/working-set expert
+ * slabs become 2 MiB-aligned + MADV_HUGEPAGE. Pair with COLI_MMAP=0 so misses
+ * pread-copy from page cache into THP slabs instead of 4 KiB mmap views. */
+static int g_hugel = 0;
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
 #define I4V2_AVAILABLE 1
