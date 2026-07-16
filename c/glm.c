@@ -2252,10 +2252,29 @@ static int expert_is_resident(Model *m, int layer, int eid){
 static int g_moe1r=0;
 /* instrumentation: prove the restructured path fires (same pattern as [I4V2]) */
 static _Atomic long g_moe1r_blocks, g_moe1r_experts;
+/* MOE1R_STATS=1: size the tiling prize. Histogram of positions-per-expert (columns
+ * available for weight-reuse) across every S>1 union block. col=1 means the
+ * expert's weight is read for a single position (no reuse); col>=2 means a
+ * multicol/tile kernel would amortize that weight read across `col` positions. */
+static int g_moe1r_stats=0;
+static _Atomic long g_m1r_colhist[65];        /* index = min(positions_per_expert,64) */
+static _Atomic long g_m1r_stat_totr, g_m1r_stat_ne, g_m1r_stat_blk;
 __attribute__((destructor)) static void moe1r_report(void){
     if(g_moe1r_blocks)
         fprintf(stderr,"[MOE1R] blocks=%ld experts=%ld\n",
                 (long)g_moe1r_blocks,(long)g_moe1r_experts);
+    if(g_moe1r_stats && g_m1r_stat_ne){
+        long ne=g_m1r_stat_ne, totr=g_m1r_stat_totr; long reuse=0;
+        fprintf(stderr,"[MOE1R_STATS] union blocks=%ld unique-experts=%ld packed-rows=%ld avg-cols/expert=%.3f\n",
+                (long)g_m1r_stat_blk, ne, totr, (double)totr/(double)ne);
+        fprintf(stderr,"[MOE1R_STATS] positions-per-expert histogram (col: count  share):\n");
+        for(int c=1;c<=64;c++){ long v=g_m1r_colhist[c]; if(!v) continue;
+            if(c>=2) reuse += (long)(c-1)*v;   /* weight-reads saved by tiling this expert */
+            fprintf(stderr,"    %2d%s : %8ld  %5.1f%%\n", c, c==64?"+":" ", v, 100.0*v/ne); }
+        /* fraction of expert weight-reads a perfect multicol kernel would eliminate */
+        fprintf(stderr,"[MOE1R_STATS] weight-read reuse: %ld of %ld reads amortized => %.1f%% fewer expert weight bytes\n",
+                reuse, totr, 100.0*reuse/(double)totr);
+    }
 }
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 /* exact per-row dot: same kernel + scalar tail as matmul_i4 / matmul_i4_pair */
@@ -2396,6 +2415,115 @@ static int moe1r_block(Model *m, ESlot **use, const int *uniq_blk, int nb,
     (void)m;(void)use;(void)uniq_blk;(void)nb;(void)idxs;(void)wsel;(void)keff0;
     (void)x;(void)out;(void)D;(void)I;
     return 0;   /* no AVX-512 build: no bit-exact single-region arm yet */
+}
+#endif
+
+/* ============ MOE1RS: the S>=2 generalization of moe1r_block ================
+ * Measured blocker (notes/mux-mtp-plan.md): at S>1 the stock loop pays 2 team
+ * dispatches + 2 serial interludes PER EXPERT of the union (~100 uniques/layer
+ * at B=16) — dispatch overhead eats the batch-union byte amortization. This
+ * runs one 64-block of the union in ONE parallel region: every (packed expert
+ * row, 8-output-rows) tile is an independent work item.
+ * Numerics: the shipped I4V2 path (i4v2_prep_buf + i4v2_rows8), one activation
+ * quant per POSITION shared by all its experts — deterministic, same accuracy
+ * class as stock's S>=2 IDOT (identical absmax quant + exact integer dots;
+ * final multiply order differs, so token parity vs stock is NOT promised —
+ * same contract as MUXMTP). I4V2-only arm: anything else returns 0 -> stock. */
+#if I4V2_AVAILABLE
+static int moe1rs_block(Model *m, ESlot **use, const int *uniq_blk, int nb,
+                        const int *idxs, const float *wsel, const int *keff,
+                        int S, int K, const float *x, float *out, int D, int I){
+    if(!(g_i4v2 && i4v2_ok(D) && i4v2_ok(I) && (I&7)==0 && S>=2 && S<=64)) return 0;
+    /* per-expert row lists + packed-row maps */
+    ESlot *ee[64]; float ew[64][64]; int16_t er[64][64]; int enr[64], ne=0, totr=0;
+    for(int j=0;j<nb;j++){
+        int eid=uniq_blk[j]; ESlot *e=use[j]; int nr=0;
+        for(int s=0;s<S;s++) for(int kk=0;kk<keff[s];kk++)
+            if(idxs[(int64_t)s*K+kk]==eid){ er[ne][nr]=(int16_t)s; ew[ne][nr]=wsel[(int64_t)s*K+kk]; nr++; break; }
+        if(!nr) continue;
+        if(e->g.fmt!=2||e->u.fmt!=2||e->d.fmt!=2) return 0;
+        if(e->g.I!=D||e->u.I!=D||e->d.O!=D||e->g.O!=I||e->u.O!=I||e->d.I!=I) return 0;
+        ee[ne]=e; enr[ne]=nr; totr+=nr; ne++;
+        if(ne>=64) break;
+    }
+    if(!ne) return 1;
+    if(g_moe1r_stats){   /* size the multicol/tiling prize from the live routing */
+        for(int e2=0;e2<ne;e2++){ int c=enr[e2]; if(c>64)c=64; g_m1r_colhist[c]++; }
+        g_m1r_stat_ne+=ne; g_m1r_stat_totr+=totr; g_m1r_stat_blk++;
+    }
+    int rex[4096]; int16_t rs_[4096]; int offr[65];   /* packed row -> expert / position */
+    { int r=0; for(int e2=0;e2<ne;e2++){ offr[e2]=r;
+          for(int q=0;q<enr[e2];q++){ rex[r]=e2; rs_[r]=er[e2][q]; r++; } }
+      offr[ne]=r; }
+    /* scratch (reuses the MOE1R thread-local): G/U sized totr*I, H totr*D,
+     * AQ totr*I (down-proj quants), AX S*D (per-position x quants) */
+    int64_t gu=(int64_t)totr*I, hn=(int64_t)totr*D;
+    if(gu>g_m1r.gu_cap){ g_m1r.G=m1r_grow(g_m1r.G,(size_t)gu*sizeof(float));
+                         g_m1r.U=m1r_grow(g_m1r.U,(size_t)gu*sizeof(float)); g_m1r.gu_cap=gu; }
+    if(hn>g_m1r.h_cap){ g_m1r.H=m1r_grow(g_m1r.H,(size_t)hn*sizeof(float)); g_m1r.h_cap=hn; }
+    if(gu>g_m1r.aq_cap){ g_m1r.AQ=m1r_grow(g_m1r.AQ,(size_t)gu); g_m1r.aq_cap=gu; }
+    if((int64_t)S*D>g_m1r.ax_cap){ g_m1r.AX=m1r_grow(g_m1r.AX,(size_t)S*D); g_m1r.ax_cap=(int)((int64_t)S*D); }
+    if(totr>g_m1r.e_cap){ g_m1r.SA=m1r_grow(g_m1r.SA,(size_t)totr*sizeof(float));
+                          g_m1r.SUMA=m1r_grow(g_m1r.SUMA,(size_t)totr*sizeof(int32_t)); g_m1r.e_cap=totr; }
+    float *G=g_m1r.G,*U=g_m1r.U,*H=g_m1r.H,*SA=g_m1r.SA;
+    int8_t *AQ=g_m1r.AQ,*AX=g_m1r.AX; int32_t *SUMA=g_m1r.SUMA;
+    float sax[64]; int32_t sumx[64];
+    const int rbD=(D+1)/2, rbI=(I+1)/2;
+    double t0=now_s();
+    #pragma omp parallel
+    {
+        /* phase 0: quantize each position's activation once, shared by all experts */
+        #pragma omp for schedule(static)
+        for(int s=0;s<S;s++) sax[s]=i4v2_prep_buf(x+(int64_t)s*D, D, AX+(int64_t)s*D, &sumx[s]);
+        /* phase 1: gate+up — items = (packed row, 8-block over 2I outputs) */
+        { int nblk=(2*I)/8;
+          #pragma omp for schedule(static)
+          for(int64_t t=0;t<(int64_t)totr*nblk;t++){
+              int r=(int)(t/nblk), zb=(int)(t%nblk)*8, gate=zb<I, o=gate?zb:zb-I;
+              int e2=rex[r], s=rs_[r];
+              QT *wq = gate ? &ee[e2]->g : &ee[e2]->u;
+              i4v2_rows8((gate?G:U)+(int64_t)r*I+o, wq->q4+(int64_t)o*rbD, wq->s+o,
+                         AX+(int64_t)s*D, sax[s], 8.f*(float)sumx[s], D);
+          } }
+        /* phase 2: SiLU*up */
+        #pragma omp for schedule(static)
+        for(int64_t z=0;z<(int64_t)totr*I;z++) G[z]=siluf(G[z])*U[z];
+        /* phase 2b: quantize each packed row's hidden for the down proj */
+        #pragma omp for schedule(static)
+        for(int r=0;r<totr;r++)
+            SA[r]=i4v2_prep_buf(G+(int64_t)r*I, I, AQ+(int64_t)r*I, &SUMA[r]);
+        /* phase 3: down proj — items = (packed row, 8-block over D outputs) */
+        { int dblk=(D+7)/8;
+          #pragma omp for schedule(static)
+          for(int64_t t=0;t<(int64_t)totr*dblk;t++){
+              int r=(int)(t/dblk), ob=(int)(t%dblk)*8, e2=rex[r];
+              QT *wd=&ee[e2]->d; float bias=8.f*(float)SUMA[r];
+              if(D-ob>=8) i4v2_rows8(H+(int64_t)r*D+ob, wd->q4+(int64_t)ob*rbI, wd->s+ob,
+                                     AQ+(int64_t)r*I, SA[r], bias, I);
+              else for(int o=ob;o<D;o++)
+                  H[(int64_t)r*D+o]=wd->s[o]*SA[r]*
+                      ((float)i4v2_row(wd->q4+(int64_t)o*rbI,AQ+(int64_t)r*I,I)-bias);
+          } }
+        /* phase 4: scatter — each thread owns output column d for ALL positions;
+         * per (s,d) the experts accumulate in union order (stock order) */
+        #pragma omp for schedule(static)
+        for(int d=0;d<D;d++)
+            for(int r=0;r<totr;r++)
+                out[(int64_t)rs_[r]*D+d] += ew[rex[r]][r-offr[rex[r]]]*H[(int64_t)r*D+d];
+    }
+    g_i4v2_pair_calls+=ne; g_i4v2_mv_calls+=ne;
+    g_i4v2_bytes += (long long)ne*(2LL*(int64_t)I*rbD+(int64_t)D*rbI);
+    g_moe1r_blocks++; g_moe1r_experts+=ne;
+    m->t_emm += now_s()-t0;
+    return 1;
+}
+#else
+static int moe1rs_block(Model *m, ESlot **use, const int *uniq_blk, int nb,
+                        const int *idxs, const float *wsel, const int *keff,
+                        int S, int K, const float *x, float *out, int D, int I){
+    (void)m;(void)use;(void)uniq_blk;(void)nb;(void)idxs;(void)wsel;(void)keff;
+    (void)S;(void)K;(void)x;(void)out;(void)D;(void)I;
+    return 0;
 }
 #endif
 
@@ -2757,6 +2885,19 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int 
             if(g_pipe) for(int j=0;j<nb;j++) if(qof[j]>=0){
                 double tw=now_s(); pipe_wait(qof[j]); m->t_edisk += now_s()-tw; }
             moe1r_done=moe1r_block(m,use,uniq+base,nb,idxs,ws,keff[0],x,out,D,I);
+        }
+        /* MOE1RS: same flag, S>=2 arm (batch-union / MTP-verify forwards) */
+        if(g_moe1r && S>1 && S<=64 && !metal_done && !moe1r_done
+#ifdef COLI_METAL
+           && !g_metal_enabled
+#endif
+#ifdef COLI_CUDA
+           && !g_cuda_enabled
+#endif
+          ){
+            if(g_pipe) for(int j=0;j<nb;j++) if(qof[j]>=0){
+                double tw=now_s(); pipe_wait(qof[j]); m->t_edisk += now_s()-tw; }
+            moe1r_done=moe1rs_block(m,use,uniq+base,nb,idxs,ws,keff,S,K,x,out,D,I);
         }
         if(!metal_done && !moe1r_done)
         for(int j=0;j<nb;j++){ int eid=uniq[base+j]; ESlot *e=use[j];
@@ -5364,6 +5505,7 @@ int main(int argc, char **argv){
     if(getenv("MUXMTP_G")) g_muxmtp_g=atoi(getenv("MUXMTP_G")); /* drafts per stream (default 3) */
     if(getenv("HUGEL")) g_hugel=atoi(getenv("HUGEL"));          /* THP-backed LRU expert slabs (use with COLI_MMAP=0) */
     if(getenv("MOE1R")) g_moe1r=atoi(getenv("MOE1R")); /* one OMP region per moe() expert block at S=1 (Day-2 restructure, default OFF) */
+    if(getenv("MOE1R_STATS")) g_moe1r_stats=atoi(getenv("MOE1R_STATS")); /* histogram positions-per-expert to size the tiling prize */
     g_temp = getenv("TEMP")?atof(getenv("TEMP")):-1;       /* -1 = auto (1.0 chat/testo, greedy altrove) */
     g_nuc  = getenv("NUCLEUS")?atof(getenv("NUCLEUS")):0.90f;  /* piu' stretto dell'ufficiale 0.95: la coda int4 e' rumore */
     if(getenv("SEED")) g_rng = (uint64_t)atoll(getenv("SEED"))*0x9E3779B97F4A7C15ULL+1;
