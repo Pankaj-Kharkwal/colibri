@@ -120,6 +120,33 @@ static inline void i4v2_rows8(float *y, const uint8_t *w, const float *sc,
     y[7]=sc[7]*sa*((float)_mm512_reduce_add_epi32(a7)-bias);
 }
 
+/* 8 rows x 2 COLUMNS: one weight unpack per k feeds BOTH positions' activations,
+ * halving expert weight DRAM traffic whenever 2 positions route to the same
+ * expert (the MoE batch-union win i4v2_rows8 leaves on the table). 16 acc + 1 wv
+ * + 2 av = 19 zmm (fits). Same integer dpbusd as i4v2_rows8 -> bit-identical per
+ * (row,col); y0/y1 are the two columns' 8-float output slices. */
+static inline void i4v2_rows8x2(float *y0, float *y1, const uint8_t *w, const float *sc,
+                                const int8_t *ap0, const int8_t *ap1,
+                                float sa0, float sa1, float bias0, float bias1, int I){
+    const int rb = I>>1;
+    __m512i c00=_mm512_setzero_si512(),c10=c00,c20=c00,c30=c00,c40=c00,c50=c00,c60=c00,c70=c00;
+    __m512i c01=c00,c11=c00,c21=c00,c31=c00,c41=c00,c51=c00,c61=c00,c71=c00;
+    for(int k=0;k<I;k+=64){
+        __m512i av0=_mm512_loadu_si512((const __m512i*)(ap0+k));
+        __m512i av1=_mm512_loadu_si512((const __m512i*)(ap1+k));
+        _mm_prefetch((const char*)(w+(k>>1)+1024), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w+(int64_t)4*rb+(k>>1)+1024), _MM_HINT_T0);
+        #define ROW(i,r) { __m512i wv=i4v2_unpack64(w+(int64_t)(i)*rb+(k>>1)); \
+            c##i##0=_mm512_dpbusd_epi32(c##i##0,wv,av0); c##i##1=_mm512_dpbusd_epi32(c##i##1,wv,av1); }
+        ROW(0,)ROW(1,)ROW(2,)ROW(3,)ROW(4,)ROW(5,)ROW(6,)ROW(7,)
+        #undef ROW
+    }
+    #define OUT(i) { y0[i]=sc[i]*sa0*((float)_mm512_reduce_add_epi32(c##i##0)-bias0); \
+                     y1[i]=sc[i]*sa1*((float)_mm512_reduce_add_epi32(c##i##1)-bias1); }
+    OUT(0)OUT(1)OUT(2)OUT(3)OUT(4)OUT(5)OUT(6)OUT(7)
+    #undef OUT
+}
+
 /* y[O] = scale[o]*sa*(dp[o]-8*suma), rows blocked by 8 to reuse the activation
  * registers (one activation load feeds 8 vpdpbusd). */
 static void i4v2_matvec(float *y, const uint8_t *q4, const float *scale,
